@@ -1516,6 +1516,18 @@ struct SpringEntry
 static std::unordered_map<ImGuiID, SpringEntry> g_springs;
 static double g_spring_clock = 0.0;
 
+// One timed arc toward target: the curve overshoots once and ends dead on the
+// target, where a sub-critically damped spring keeps wobbling while it settles.
+struct EaseEntry
+{
+    double start = 0.0;
+    double last_seen = 0.0;
+    float from = 0.0f;
+    float to = 0.0f;
+    bool initialized = false;
+};
+static std::unordered_map<ImGuiID, EaseEntry> g_eases;
+
 void ImGuiM3ClearSprings()
 {
     // drop springs untouched for a while so a long session can't grow the map forever.
@@ -1526,6 +1538,35 @@ void ImGuiM3ClearSprings()
         else
             ++it;
     }
+    for (auto it = g_eases.begin(); it != g_eases.end();)
+    {
+        if (g_spring_clock - it->second.last_seen > 30.0)
+            it = g_eases.erase(it);
+        else
+            ++it;
+    }
+}
+
+static float EaseStep(ImGuiID id, float target, float duration_ms, float (*ease)(float))
+{
+    EaseEntry& e = g_eases[id];
+    e.last_seen = g_spring_clock;
+    if (!e.initialized)
+    {
+        e.initialized = true;
+        e.from = e.to = target;
+        e.start = g_spring_clock;
+    }
+    else if (target != e.to)
+    {
+        // retarget mid-flight: continue from wherever the arc is now
+        const float t = (float)ImClamp((g_spring_clock - e.start) * 1000.0 / duration_ms, 0.0, 1.0);
+        e.from = e.from + (e.to - e.from) * ease(t);
+        e.to = target;
+        e.start = g_spring_clock;
+    }
+    const float t = (float)ImClamp((g_spring_clock - e.start) * 1000.0 / duration_ms, 0.0, 1.0);
+    return e.from + (e.to - e.from) * ease(t);
 }
 
 static float SpringStep(ImGuiID id, float target, float damping_ratio, float stiffness)
@@ -2361,11 +2402,8 @@ bool ImGui::M3SwitchScaled(const char* label, const char* id_str, bool* v, float
     const float pill = ImMin(track_h, track_w) * 0.5f;
     const ImGuiM3ShapeRounding track_rounding{ pill, pill, pill, pill };
 
-    // Press narrows the track, which is the switch's own shape morph. Slower
-    // and less bouncy than the shared default spatial spring (0.9 + 120 settles
-    // in ~405ms, where the default's 0.8 + 380 settled in ~257ms and read as a
-    // snap).
-    const float press_t = ImGuiM3SpringStep(id ^ 0x5357, held ? 1.0f : 0.0f, 0.9f, 120.0f);
+    // Press narrows the track, which is the switch's own shape morph.
+    const float press_t = EaseStep(id ^ 0x5357, held ? 1.0f : 0.0f, 150.0f, ImGuiM3EaseExpressiveFastSpatial);
 
     // Handle: 22dp normally, 26dp when pressed, with a spring so it grows.
     // on and off share the icon handle size so the side padding is identical,
@@ -2380,11 +2418,12 @@ bool ImGui::M3SwitchScaled(const char* label, const char* id_str, bool* v, float
         handle_size);
     const float inset = (track_h - handle_size) * 0.5f;
 
-    // The toggle animation proper: the handle springs from its previous side to
-    // the new one, settling in ~410ms with a light bounce (damping 0.75,
-    // stiffness 170). Its resting spot is clamped to the track, so the overshoot
-    // can use the padding but the circle can never leave the pill.
-    const float toggle_t = ImGuiM3SpringStep(id ^ 0x5351, on ? 1.0f : 0.0f, 0.75f, 170.0f);
+    // The toggle animation proper: turning on rides one overshoot arc
+    // (expressive spatial, ~9% peak at the 110ms mark of 200ms); turning off
+    // takes the same road without the bounce, which read as jitter on the way
+    // back.
+    const float toggle_t = EaseStep(id ^ 0x5351, on ? 1.0f : 0.0f, 200.0f,
+                                    on ? ImGuiM3EaseExpressiveFastSpatial : ImGuiM3EaseStandardDecelerate);
 
     ImGuiM3DrawContainer(window->DrawList, track_bb, track_rounding, PackU32(on ? track_on_color : track_off_color),
                          PackU32(on ? ImGuiM3Color(ImGuiM3Role_SurfaceTint) : outline_off_color),
@@ -2397,7 +2436,9 @@ bool ImGui::M3SwitchScaled(const char* label, const char* id_str, bool* v, float
     const float handle_half = handle_size * 0.5f;
     const float x_off = track_bb.Min.x + inset + handle_half;
     const float x_on  = track_bb.Min.x + track_width - inset - handle_half;
-    const float handle_x = ImClamp(x_off + (x_on - x_off) * toggle_t, ImMin(x_off, x_on), ImMax(x_off, x_on));
+    // the bounce may ride into the side padding but never out of the pill
+    const float handle_x = ImClamp(x_off + (x_on - x_off) * toggle_t,
+                                   ImMin(x_off, x_on) - inset, ImMax(x_off, x_on) + inset);
     const ImVec2 handle_center(handle_x, track_bb.GetCenter().y);
     const float handle_r = handle_size * 0.5f;
     const ImU32 handle_col = on ? PackU32(ImGuiM3Color(ImGuiM3Role_OnPrimary)) : PackU32(ImGuiM3Color(ImGuiM3Role_Outline));
