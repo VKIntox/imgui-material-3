@@ -563,8 +563,17 @@ static void ResolveTheme()
 
 // Non-color token parsing: every entry maps a `.colors` key to a metrics field.
 
+static bool ParseBoolValue(const std::string& value, bool* out);
+
 static void ApplyMetricToken(const char* key, const char* value, ImGuiM3Metrics& m, std::string& err)
 {
+    if (strcmp(key, "reduced_motion") == 0)
+    {
+        if (!ParseBoolValue(value, &m.reduced_motion))
+            err = std::string("expected a boolean for '") + key + "', got '" + value + "'";
+        return;
+    }
+
     // strtod tells a real zero from an unparseable one by where it stops, so a
     // written "0.000000" parses instead of being rejected as no number.
     char* end = nullptr;
@@ -633,6 +642,23 @@ static void ApplyMetricToken(const char* key, const char* value, ImGuiM3Metrics&
 #undef MET
 
     err = std::string("unknown token '") + key + "'";
+}
+
+static void MigrateLegacyMetrics(ImGuiM3Metrics& m)
+{
+    // Theme sheets written before the Expressive pass pinned the old component
+    // defaults. Move only those exact legacy values; deliberate custom sizes stay.
+    if (m.fab_size == 56.0f && m.fab_icon == 24.0f)
+    {
+        m.fab_size = 80.0f;
+        m.fab_icon = 28.0f;
+    }
+    if (m.menu_radius == 24.0f || m.menu_radius == 32.0f)
+        m.menu_radius = 48.0f;
+    if (m.nav_indicator_width == 64.0f)
+        m.nav_indicator_width = 56.0f;
+    if (m.switch_handle == 20.0f)
+        m.switch_handle = 16.0f;
 }
 
 static std::string Trim(const std::string& s)
@@ -908,6 +934,8 @@ static void LoadThemeFile(const std::string& path)
         }
     }
 
+    MigrateLegacyMetrics(g_theme.metrics);
+
     // reconcile the file's role lines against the derivation: an equal line stays
     // derived, a differing one is pinned. keeps write→reload idempotent without
     // dropping hand edits.
@@ -1101,6 +1129,7 @@ bool ImGuiM3WriteThemeFile(const char* path)
     out += "[expressive]\n";
     out += "density                  = " + std::to_string(m.density) + "\n";
     out += "shape_scale              = " + std::to_string(m.shape_scale) + "\n";
+    out += "reduced_motion           = " + std::string(m.reduced_motion ? "true" : "false") + "\n";
     out += "corner_none              = " + std::to_string(m.corner_none) + "\n";
     out += "corner_xs                = " + std::to_string(m.corner_xs) + "\n";
     out += "corner_s                 = " + std::to_string(m.corner_s) + "\n";
@@ -1293,6 +1322,8 @@ void ImGuiM3SetThemePreset(ImU32 source, ImGuiM3Variant variant, ImGuiM3Contrast
     ResolveTheme();
 }
 
+static void ClearRuntimeState();
+
 void ImGuiM3Shutdown()
 {
     g_theme.role_flags[0] = 0;
@@ -1301,6 +1332,7 @@ void ImGuiM3Shutdown()
     g_theme.initialised = false;
     g_icon_font = nullptr;
     g_icon_font_bold = nullptr;
+    ClearRuntimeState();
 }
 
 // fills every ImGuiCol_ slot from roles, leaving nothing on imgui's defaults.
@@ -1440,7 +1472,7 @@ void ImGuiM3ApplyToStyle(float ui_scale)
     c[ImGuiCol_DragDropTargetBg]     = WithAlpha(primary, 0.16f);
     c[ImGuiCol_UnsavedMarker]        = primary;
 
-    c[ImGuiCol_NavCursor]            = primary;
+    c[ImGuiCol_NavCursor]            = WithAlpha(primary, 0.0f);
     c[ImGuiCol_NavWindowingHighlight]= primary;
     c[ImGuiCol_NavWindowingDimBg]    = WithAlpha(scrim, m.scrim_opacity);
     c[ImGuiCol_ModalWindowDimBg]     = WithAlpha(scrim, m.scrim_opacity);
@@ -1486,7 +1518,7 @@ void ImGuiM3ApplyToStyle(float ui_scale)
     style.WindowTitleAlign    = ImVec2(0.5f, 0.5f);
     style.ButtonTextAlign     = ImVec2(0.5f, 0.5f);
     style.SelectableTextAlign = ImVec2(0.0f, 0.5f);
-    style.Colors[ImGuiCol_NavCursor].w = 1.0f;
+    style.Colors[ImGuiCol_NavCursor].w = 0.0f;
 
     // some roles are locals only to document the palette; the rest are unused, so
     // silence the warnings rather than delete the names.
@@ -1549,6 +1581,8 @@ void ImGuiM3ClearSprings()
 
 static float EaseStep(ImGuiID id, float target, float duration_ms, float (*ease)(float))
 {
+    if (ImGuiM3GetMetrics().reduced_motion)
+        return target;
     EaseEntry& e = g_eases[id];
     e.last_seen = g_spring_clock;
     if (!e.initialized)
@@ -1572,6 +1606,8 @@ static float EaseStep(ImGuiID id, float target, float duration_ms, float (*ease)
 static float SpringStep(ImGuiID id, float target, float damping_ratio, float stiffness)
 {
     const ImGuiM3Metrics& m = ImGuiM3GetMetrics();
+    if (m.reduced_motion)
+        return target;
     SpringEntry& entry = g_springs[id];
     entry.last_seen = g_spring_clock;
 
@@ -1588,16 +1624,37 @@ static float SpringStep(ImGuiID id, float target, float damping_ratio, float sti
         return target;
     }
 
-    // sub-stepped: explicit damping needs 2*zeta*omega*dt < 1, and effects-fast
-    // (3800) breaks that at 60Hz, so the spring diverged instead of settling.
-    const int   substeps = ImClamp((int)ImCeil(dt_frame * omega * 4.0f), 1, 64);
-    const float dt = dt_frame / (float)substeps;
-    for (int step = 0; step < substeps; ++step)
+    const float displacement = entry.spring.value - target;
+    if (damping_ratio < 0.999f)
     {
-        const float displacement = entry.spring.value - target;
-        const float acceleration = -stiffness * displacement - 2.0f * damping_ratio * omega * entry.spring.velocity;
-        entry.spring.velocity += acceleration * dt;
-        entry.spring.value += entry.spring.velocity * dt;
+        const float damped_omega = omega * ImSqrt(ImMax(0.0f, 1.0f - damping_ratio * damping_ratio));
+        const float decay = expf(-damping_ratio * omega * dt_frame);
+        const float cosine = ImCos(damped_omega * dt_frame);
+        const float sine = ImSin(damped_omega * dt_frame);
+        const float b = (entry.spring.velocity + damping_ratio * omega * displacement) / damped_omega;
+        const float oscillation = displacement * cosine + b * sine;
+        entry.spring.value = target + decay * oscillation;
+        entry.spring.velocity = decay * ((-damping_ratio * omega) * oscillation
+            + (-displacement * damped_omega * sine + b * damped_omega * cosine));
+    }
+    else if (damping_ratio <= 1.001f)
+    {
+        const float decay = expf(-omega * dt_frame);
+        const float b = entry.spring.velocity + omega * displacement;
+        entry.spring.value = target + (displacement + b * dt_frame) * decay;
+        entry.spring.velocity = (entry.spring.velocity - omega * b * dt_frame) * decay;
+    }
+    else
+    {
+        const int substeps = ImClamp((int)ImCeil(dt_frame * omega * 4.0f), 1, 64);
+        const float dt = dt_frame / (float)substeps;
+        for (int step = 0; step < substeps; ++step)
+        {
+            const float x = entry.spring.value - target;
+            const float acceleration = -stiffness * x - 2.0f * damping_ratio * omega * entry.spring.velocity;
+            entry.spring.velocity += acceleration * dt;
+            entry.spring.value += entry.spring.velocity * dt;
+        }
     }
 
     // settle below a thousandth of a pixel and stop touching the entry.
@@ -1657,8 +1714,23 @@ static ImFont* g_font_regular = nullptr;
 static ImFont* g_font_medium = nullptr;
 static ImFont* g_font_bold = nullptr;
 static ImFont* g_font_extra_bold = nullptr;
+static ImFont* g_font_doc_regular = nullptr;
+static ImFont* g_font_doc_medium = nullptr;
 static ImFont* g_font_body_bold = nullptr;
 static const ImGuiM3Spacing g_spacing;
+
+static void ClearRuntimeState()
+{
+    g_font_regular = nullptr;
+    g_font_medium = nullptr;
+    g_font_bold = nullptr;
+    g_font_extra_bold = nullptr;
+    g_font_doc_regular = nullptr;
+    g_font_doc_medium = nullptr;
+    g_font_body_bold = nullptr;
+    g_springs.clear();
+    g_eases.clear();
+}
 
 void ImGuiM3SetTextFonts(ImFont* regular, ImFont* medium, ImFont* bold, ImFont* extra_bold)
 {
@@ -1666,6 +1738,12 @@ void ImGuiM3SetTextFonts(ImFont* regular, ImFont* medium, ImFont* bold, ImFont* 
     g_font_medium = medium;
     g_font_bold = bold;
     g_font_extra_bold = extra_bold;
+}
+
+void ImGuiM3SetDocumentFonts(ImFont* regular, ImFont* medium)
+{
+    g_font_doc_regular = regular;
+    g_font_doc_medium = medium;
 }
 
 void ImGuiM3SetBodyBoldFont(ImFont* body_bold)
@@ -1687,6 +1765,8 @@ ImFont* ImGuiM3FontBold()      { return g_font_bold ? g_font_bold : (g_font_regu
 ImFont* ImGuiM3FontExtraBold() { return g_font_extra_bold ? g_font_extra_bold : (g_font_regular ? g_font_regular : FirstAtlasFont()); }
 ImFont* ImGuiM3FontBodyBold()  { return g_font_body_bold ? g_font_body_bold : (g_font_medium ? g_font_medium : (g_font_regular ? g_font_regular : FirstAtlasFont())); }
 ImFont* ImGuiM3FontRegular()   { return g_font_regular ? g_font_regular : FirstAtlasFont(); }
+ImFont* ImGuiM3FontDocumentRegular() { return g_font_doc_regular ? g_font_doc_regular : ImGuiM3FontRegular(); }
+ImFont* ImGuiM3FontDocumentMedium()  { return g_font_doc_medium ? g_font_doc_medium : ImGuiM3FontMedium(); }
 
 // Material 3 type scale (v0.192). Sizes/line-heights are sp, tracking is px.
 // brand styles use the document face (Google Sans Flex), plain styles the body
@@ -1709,27 +1789,45 @@ static const ImGuiM3TypeSpec kImGuiM3TypeScale[ImGuiM3Type_COUNT] = {
     /* LabelSmall     */ { 11.0f, 16.0f,  0.50f, 500, false },
 };
 
-ImGuiM3TypeSpec ImGuiM3GetTypeStyle(ImGuiM3TypeStyle style)
+ImGuiM3TypeSpec ImGuiM3GetTypeStyle(ImGuiM3TypeStyle style, bool emphasized)
 {
     if (style < 0 || style >= ImGuiM3Type_COUNT)
         style = ImGuiM3Type_BodyMedium;
-    return kImGuiM3TypeScale[style];
+    ImGuiM3TypeSpec spec = kImGuiM3TypeScale[style];
+    if (emphasized)
+    {
+        if (spec.brand)
+            spec.weight = 500;
+        else if (style >= ImGuiM3Type_LabelLarge)
+            spec.weight = 700;
+        else
+            spec.weight = ImMax(500, spec.weight);
+    }
+    return spec;
 }
 
-ImFont* ImGuiM3TypeStyleFont(ImGuiM3TypeStyle style)
+ImFont* ImGuiM3TypeStyleFont(ImGuiM3TypeStyle style, bool emphasized)
 {
-    const ImGuiM3TypeSpec s = ImGuiM3GetTypeStyle(style);
+    const ImGuiM3TypeSpec s = ImGuiM3GetTypeStyle(style, emphasized);
     if (s.brand)
-        return s.size >= 36.0f ? ImGuiM3FontExtraBold() : ImGuiM3FontBold();
+    {
+        if (s.weight >= 700)
+            return ImGuiM3FontBold();
+        if (s.weight >= 500)
+            return ImGuiM3FontDocumentMedium();
+        return ImGuiM3FontDocumentRegular();
+    }
+    if (s.weight >= 700)
+        return ImGuiM3FontBodyBold();
     return s.weight >= 500 ? ImGuiM3FontMedium() : ImGuiM3FontRegular();
 }
 
 // Apply a typescale role. `scale` multiplies the size (e.g. a hero readout).
-void ImGuiM3PushTextStyle(ImGuiM3TypeStyle style, float scale)
+void ImGuiM3PushTextStyle(ImGuiM3TypeStyle style, float scale, bool emphasized)
 {
-    const ImGuiM3TypeSpec s = ImGuiM3GetTypeStyle(style);
+    const ImGuiM3TypeSpec s = ImGuiM3GetTypeStyle(style, emphasized);
     const float density = ImGuiM3GetMetrics().density;
-    ImGui::PushFont(ImGuiM3TypeStyleFont(style), s.size * scale * density);
+    ImGui::PushFont(ImGuiM3TypeStyleFont(style, emphasized), s.size * scale * density);
 }
 
 void ImGuiM3PopTextStyle()
@@ -1870,7 +1968,7 @@ ImGuiM3ShapeRounding ImGuiM3MorphedRounding(ImVec2 size, float radius, float pre
 {
     const ImGuiM3Metrics& m = ImGuiM3GetMetrics();
     // corner morphs run on the default spatial spring.
-    const float t = ImGuiM3SpringStepSpatialDefault(id, pressed ? 1.0f : 0.0f);
+    const float t = ImSaturate(ImGuiM3SpringStepSpatialDefault(id, pressed ? 1.0f : 0.0f));
     float r = radius + (pressed_radius - radius) * t;
     if (radius > 1000.0f)
         r = ImMin(radius, ImMin(size.x, size.y) * 0.5f);
@@ -2014,6 +2112,66 @@ void ImGuiM3DrawStateLayer(ImDrawList* draw_list, const ImRect& bb, ImGuiM3Shape
     ImGuiM3PathRoundedRect(draw_list, bb, rounding, col);
 }
 
+void ImGuiM3DrawFocusIndicator(ImDrawList*, const ImRect&, ImGuiM3ShapeRounding, ImGuiM3Role)
+{
+}
+
+static std::vector<ImVec2> BuildCookieContour(float rotation, int steps)
+{
+    std::vector<ImVec2> result(steps);
+    constexpr float lobes = 12.0f;
+    constexpr float amplitude = 2.5f;
+    for (int i = 0; i < steps; ++i)
+    {
+        const float theta = (float)i / (float)steps * IM_PI * 2.0f;
+        const float angle = theta - IM_PI * 0.5f + rotation;
+        const float radius = 41.0f + amplitude * cosf(lobes * theta);
+        result[i] = ImVec2(cosf(angle), sinf(angle)) * (radius / 100.0f);
+    }
+    return result;
+}
+
+void ImGuiM3DrawShapeMorph(ImDrawList* draw_list, const ImRect& bb, ImGuiM3MorphShape from,
+                           ImGuiM3MorphShape to, float morph01, ImU32 color)
+{
+    if (bb.GetWidth() <= 0.0f || bb.GetHeight() <= 0.0f || color == 0)
+        return;
+    constexpr int samples = 120;
+    const float t = ImSaturate(morph01);
+    const float radius = ImMin(bb.GetWidth(), bb.GetHeight());
+    const bool uses_cookie = from == ImGuiM3MorphShape_Cookie || to == ImGuiM3MorphShape_Cookie;
+    const float rotationT = 1.0f - ImPow(1.0f - t, 3.0f);
+    const std::vector<ImVec2> cookie = uses_cookie
+        ? BuildCookieContour(-IM_PI * 0.5f * (1.0f - rotationT), samples) : std::vector<ImVec2>();
+    const float start_angle = uses_cookie && !cookie.empty()
+        ? atan2f(cookie[0].y, cookie[0].x) : 0.0f;
+    std::vector<ImVec2> points(samples);
+    for (int i = 0; i < samples; ++i)
+    {
+        const float angle = start_angle + (float)i / (float)samples * IM_PI * 2.0f;
+        auto radial = [angle](ImGuiM3MorphShape shape) {
+            switch (shape)
+            {
+            case ImGuiM3MorphShape_SoftBurst: return 0.44f + 0.06f * cosf(angle * 8.0f);
+            case ImGuiM3MorphShape_Flower:    return 0.42f + 0.08f * cosf(angle * 6.0f);
+            default:                          return 0.438f;
+            }
+        };
+        const ImVec2 a = from == ImGuiM3MorphShape_Cookie ? cookie[i]
+            : ImVec2(cosf(angle), sinf(angle)) * radial(from);
+        const ImVec2 b = to == ImGuiM3MorphShape_Cookie ? cookie[i]
+            : ImVec2(cosf(angle), sinf(angle)) * radial(to);
+        const ImVec2 point = ImLerp(a, b, t);
+        points[i] = bb.GetCenter() + point * radius;
+    }
+    constexpr float cookie_fringe_scale = 2.0f;
+    const float previousFringe = draw_list->_FringeScale;
+    if (uses_cookie)
+        draw_list->_FringeScale = ImMax(previousFringe, cookie_fringe_scale);
+    draw_list->AddConcavePolyFilled(points.data(), samples, color);
+    draw_list->_FringeScale = previousFringe;
+}
+
 void ImGuiM3DrawIconFace(ImDrawList* draw_list, ImFont* icon, const char* glyph, const ImRect& bb, float px, ImU32 col)
 {
     if (!icon || !glyph || px <= 0.0f)
@@ -2054,9 +2212,10 @@ void ImGuiM3DrawIconMorph(ImDrawList* draw_list, const char* glyph, const ImRect
         ImGuiM3DrawIconFace(draw_list, bold, glyph, bb, px, col);
         return;
     }
-    const ImU32 fade = (col & 0x00FFFFFFu) | ((ImU32)((float)((col >> 24) & 0xFFu) * w) << 24);
-    ImGuiM3DrawIconFace(draw_list, regular, glyph, bb, px, col);
-    ImGuiM3DrawIconFace(draw_list, bold, glyph, bb, px, fade);
+    const ImU32 regular_col = (col & 0x00FFFFFFu) | ((ImU32)((float)((col >> 24) & 0xFFu) * (1.0f - w)) << 24);
+    const ImU32 bold_col = (col & 0x00FFFFFFu) | ((ImU32)((float)((col >> 24) & 0xFFu) * w) << 24);
+    ImGuiM3DrawIconFace(draw_list, regular, glyph, bb, px, regular_col);
+    ImGuiM3DrawIconFace(draw_list, bold, glyph, bb, px, bold_col);
 }
 
 bool ImGuiM3IconInkCenterXY(ImFont* font, float px, const char* text, ImVec2& out_center)
@@ -2157,6 +2316,7 @@ void ImGuiM3DrawScrim(ImDrawList* draw_list, const ImRect& bb)
 void ImGuiM3NewFrame()
 {
     g_spring_clock += ImGui::GetIO().DeltaTime > 0.0f ? ImGui::GetIO().DeltaTime : 1.0f / 60.0f;
+    ImGuiM3ClearSprings();
 
     if (g_theme.file_path.empty())
         return;
@@ -2232,14 +2392,14 @@ namespace
         case ImGuiM3Button_DestructiveTonal:     return {ImGuiM3Role_ErrorContainer, ImGuiM3Role_OnErrorContainer, ImGuiM3Role_OnErrorContainer, false, 0};
         case ImGuiM3Button_DestructiveOutlined:  return {ImGuiM3Role_Surface, ImGuiM3Role_Error, ImGuiM3Role_Error, true, 0, ImGuiM3Role_Error};
         case ImGuiM3Button_Filled:
-        default:                                 return {ImGuiM3Role_Primary, ImGuiM3Role_OnPrimary, ImGuiM3Role_OnPrimary, false, 1};
+        default:                                 return {ImGuiM3Role_Primary, ImGuiM3Role_OnPrimary, ImGuiM3Role_OnPrimary, false, 0};
         }
     }
 
     int CardDepth = 0;
 }
 
-bool ImGui::M3Button(const char* label, ImGuiM3ButtonVariant variant, const ImVec2& size_arg, bool strong_label, ImGuiM3ButtonEdge edge)
+bool ImGui::M3Button(const char* label, ImGuiM3ButtonVariant variant, const ImVec2& size_arg, bool strong_label, ImGuiM3ButtonEdge edge, const char* leading_icon, float icon_px_override)
 {
     ImGuiContext& g = *GImGui;
     ImGuiWindow* window = GetCurrentWindow();
@@ -2249,6 +2409,17 @@ bool ImGui::M3Button(const char* label, ImGuiM3ButtonVariant variant, const ImVe
     const ImGuiM3Metrics& m = ImGuiM3GetMetrics();
     const ButtonPaint paint = PaintFor(variant);
     const ImGuiID id = window->GetID(label);
+    const bool disabled = (g.CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
+    const float button_h = size_arg.y > 0.0f ? size_arg.y : m.button_height_default * m.density;
+    float icon_px = (button_h <= m.button_height_xsmall * m.density + 0.5f ? m.button_icon_xsmall
+                     : button_h <= m.button_height_small * m.density + 0.5f ? m.button_icon_small
+                     : button_h <= m.button_height_default * m.density + 0.5f ? m.button_icon_default
+                     : button_h <= m.button_height_medium * m.density + 0.5f ? m.button_icon_medium
+                     : m.button_icon_large) * m.density;
+    if (icon_px_override > 0.0f)
+        icon_px = icon_px_override;
+    const bool has_leading_icon = leading_icon && ImGuiM3IconFont();
+    const float leading_space = has_leading_icon ? icon_px + 8.0f * m.density : 0.0f;
 
     // measure in the face the label is drawn in: the weights of this variable
     // font have different advances, so measuring in the frame's face missizes
@@ -2264,7 +2435,7 @@ bool ImGui::M3Button(const char* label, ImGuiM3ButtonVariant variant, const ImVe
         PopFont();
 
     ImVec2 pos = window->DC.CursorPos;
-    ImVec2 size = CalcItemSize(size_arg, label_size.x + m.button_padding_x * 2.0f * m.density, m.button_height_default * m.density);
+    ImVec2 size = CalcItemSize(size_arg, label_size.x + leading_space + m.button_padding_x * 2.0f * m.density, m.button_height_default * m.density);
     const ImRect bb(pos, pos + size);
     ItemSize(size);
     if (!ItemAdd(bb, id))
@@ -2272,25 +2443,24 @@ bool ImGui::M3Button(const char* label, ImGuiM3ButtonVariant variant, const ImVe
 
     bool hovered, held;
     const bool pressed = ButtonBehavior(bb, id, &hovered, &held);
-    RenderNavCursor(bb, id);
 
-    // corners morph corner-full → corner-small while pressed, on the expressive
-    // spatial spring (same motion path as the switch).
-    const float rest_radius = ImGuiM3Radius(ImGuiM3Shape_Full);
-    const float press_radius = ImGuiM3Radius(ImGuiM3Shape_ExtraSmall);
-    // effects-default rather than the spatial-slow spring: a click that is over in
-    // a tenth of a second has to show the morph, or half the buttons look static.
-    const float morph = ImGuiM3SpringStepEffectsDefault(id ^ 0x42544F, held ? 1.0f : 0.0f);
+    // Expressive buttons round down while pressed. The pressed corner follows
+    // the component size instead of using one radius for every control.
+    const float rest_radius = ImMin(size.x, size.y) * 0.5f;
+    const float press_radius = (button_h <= m.button_height_small * m.density + 0.5f
+                             ? ImGuiM3Radius(ImGuiM3Shape_Medium)
+                             : button_h <= m.button_height_medium * m.density + 0.5f
+                             ? ImGuiM3Radius(ImGuiM3Shape_Medium)
+                             : ImGuiM3Radius(ImGuiM3Shape_Large));
+    const float morph = ImSaturate(ImGuiM3SpringStepSpatialDefault(id ^ 0x42544F, held ? 1.0f : 0.0f));
     ImGuiM3ShapeRounding rounding;
     if (edge == ImGuiM3Button_Alone)
     {
-        const float radius = ImMin(rest_radius + (press_radius - rest_radius) * morph, ImMin(size.x, size.y) * 0.5f);
+        const float radius = ImLerp(rest_radius, press_radius, morph);
         rounding = ImGuiM3ShapeRounding{ radius, radius, radius, radius };
     }
     else
     {
-        // the connected group's shape: pill on the outer edge, a modest radius on
-        // the shared one, and the press rounds the pill corners down.
         rounding = ImGuiM3ConnectedSegmentRounding(size, edge == ImGuiM3Button_Leading ? 0 : 1, 2);
         auto morph_corner = [&](float c) { return c + (ImMin(c, press_radius) - c) * morph; };
         rounding.tl = morph_corner(rounding.tl);
@@ -2299,33 +2469,57 @@ bool ImGui::M3Button(const char* label, ImGuiM3ButtonVariant variant, const ImVe
         rounding.bl = morph_corner(rounding.bl);
     }
 
-    // grouped buttons share a surface, so a shadow would draw into the seam
-    if (paint.elevation > 0 && edge == ImGuiM3Button_Alone)
-        ImGuiM3DrawElevation(window->DrawList, bb, rounding, paint.elevation);
+    int elevation = paint.elevation;
+    if (paint.elevation == 1 && hovered && !held)
+        elevation = 2;
+    if (elevation > 0 && edge == ImGuiM3Button_Alone && !disabled)
+        ImGuiM3DrawElevation(window->DrawList, bb, rounding, elevation);
 
-    const ImU32 fill = paint.has_outline ? 0u : ImGuiM3ColorU32(paint.container_role);
-    const ImU32 outline = paint.has_outline ? ImGuiM3ColorU32(paint.outline_role) : 0u;
+    const ImVec4 container_color = disabled ? WithAlpha(ImGuiM3Color(paint.container_role), 0.12f)
+                                            : ImGuiM3Color(paint.container_role);
+    const ImU32 fill = paint.has_outline ? 0u : PackU32(container_color);
+    const ImU32 outline = paint.has_outline ? PackU32(disabled ? WithAlpha(ImGuiM3Color(paint.outline_role), 0.12f)
+                                                               : ImGuiM3Color(paint.outline_role)) : 0u;
     ImGuiM3DrawContainer(window->DrawList, bb, rounding, fill, outline, m.button_outline_width * m.density);
 
-    // State layer, drawn after the container and before the label.
-    ImGuiM3State state = ImGuiM3State_Enabled;
-    if (hovered && held) state = ImGuiM3State_Pressed;
-    else if (hovered)      state = ImGuiM3State_Hovered;
-    ImGuiM3DrawStateLayer(window->DrawList, bb, rounding, paint.layer_role, state);
+    if (!disabled)
+    {
+        const ImGuiM3State state = (hovered && held) ? ImGuiM3State_Pressed
+                                  : hovered ? ImGuiM3State_Hovered : ImGuiM3State_Enabled;
+        ImGuiM3DrawStateLayer(window->DrawList, bb, rounding, paint.layer_role, state);
+        if (g.NavId == id)
+            ImGuiM3DrawFocusIndicator(window->DrawList, bb, rounding);
+    }
 
-    PushStyleColor(ImGuiCol_Text, ImGuiM3ColorU32(paint.label_role));
-    // Dialog actions read a step stronger than the default medium: M3's
-    // label-large at a touch more size, bold when the caller asks for it.
+    const float disabled_content = disabled ? ImClamp(0.38f / ImMax(GetStyle().Alpha, 0.01f), 0.0f, 1.0f) : 1.0f;
+    const ImU32 label_color = disabled ? PackU32(WithAlpha(ImGuiM3Color(paint.label_role), disabled_content))
+                                       : ImGuiM3ColorU32(paint.label_role);
+    if (has_leading_icon)
+    {
+        const float icon_x = bb.Min.x + m.button_padding_x * m.density;
+        ImGuiM3DrawIcon(window->DrawList, leading_icon,
+                        ImRect(ImVec2(icon_x, bb.Min.y), ImVec2(icon_x + icon_px, bb.Max.y)),
+                        icon_px, label_color);
+    }
+
+    PushStyleColor(ImGuiCol_Text, label_color);
     if (label_font)
         PushFont(label_font, GetFontSize() * label_scale);
     const ImVec2 weighted_label_size = label_font ? CalcTextSize(label, NULL, true) : label_size;
-    // a lone icon glyph is ink-centred in the square; text labels use the normal
-    // centred/clipped layout.
     ImVec2 ink_center;
-    if (ImGuiM3IconInkCenterXY(GetFont(), GetFontSize(), label, ink_center))
-        RenderText(ImVec2(bb.GetCenter().x - ink_center.x, bb.GetCenter().y - ink_center.y), label);
+    const bool lone_icon = !has_leading_icon && ImGuiM3IconFont()
+        && ImGuiM3IconInkCenterXY(ImGuiM3IconFont(), icon_px, label, ink_center);
+    if (lone_icon)
+    {
+        ImGuiM3DrawIcon(window->DrawList, label, bb, icon_px, label_color);
+    }
     else
-        RenderTextClipped(bb.Min + ImVec2(m.button_padding_x * m.density, 0.0f), bb.Max - ImVec2(m.button_padding_x * m.density, 0.0f), label, NULL, &weighted_label_size, ImVec2(0.5f, 0.5f), &bb);
+    {
+        const float left = bb.Min.x + m.button_padding_x * m.density + leading_space;
+        const float right = bb.Max.x - m.button_padding_x * m.density;
+        RenderTextClipped(ImVec2(left, bb.Min.y), ImVec2(right, bb.Max.y), label, NULL,
+                          &weighted_label_size, ImVec2(has_leading_icon ? 0.0f : 0.5f, 0.5f), &bb);
+    }
     if (label_font)
         PopFont();
     PopStyleColor();
@@ -2351,7 +2545,8 @@ bool ImGui::M3IconButton(const char* glyph, const char* tooltip, ImGuiM3ButtonVa
 {
     const ImGuiM3Metrics& m = ImGuiM3GetMetrics();
     const float size = m.icon_button_size * m.density;
-    if (M3Button(glyph, variant, ImVec2(size, size)))
+    if (M3Button(glyph, variant, ImVec2(size, size), false, ImGuiM3Button_Alone, nullptr,
+                 m.icon_button_icon * m.density))
     {
         if (tooltip)
             SetItemTooltip("%s", tooltip);
@@ -2378,6 +2573,7 @@ bool ImGui::M3SwitchScaled(const char* label, const char* id_str, bool* v, float
 
     const ImGuiM3Metrics& m = ImGuiM3GetMetrics();
     scale = ImMax(scale, 0.2f);
+    const bool disabled = (g.CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
     const ImGuiID id = window->GetID(id_str);
     const ImVec2 label_size = label ? CalcTextSize(label, NULL, true) : ImVec2(0, 0);
 
@@ -2395,27 +2591,20 @@ bool ImGui::M3SwitchScaled(const char* label, const char* id_str, bool* v, float
     bool pressed = ButtonBehavior(total_bb, id, &hovered, &held);
 
     // selected track is primary with a check; unselected is surface-container-highest.
-    const bool on = *v;
     const ImVec4 track_on_color = ImGuiM3Color(ImGuiM3Role_Primary);
     const ImVec4 track_off_color = ImGuiM3Color(ImGuiM3Role_SurfaceContainerHighest);
     const ImVec4 outline_off_color = ImGuiM3Color(ImGuiM3Role_Outline);
     const float pill = ImMin(track_h, track_w) * 0.5f;
     const ImGuiM3ShapeRounding track_rounding{ pill, pill, pill, pill };
 
-    // Press narrows the track, which is the switch's own shape morph.
-    const float press_t = EaseStep(id ^ 0x5357, held ? 1.0f : 0.0f, 150.0f, ImGuiM3EaseExpressiveFastSpatial);
-
-    // Handle: 22dp normally, 26dp when pressed, with a spring so it grows.
-    // on and off share the icon handle size so the side padding is identical,
-    // and the inset tracks the vertical centring so all four gaps match.
-    // The spring's overshoot is clamped to the track: without it the circle can
-    // grow past the pill's height or push its travel negative and leave the pill.
-    const float handle_size = ImMin(
-        (m.switch_handle_with_icon + (m.switch_pressed_handle - m.switch_handle_with_icon) * press_t) * m.density * scale,
-        track_h);
-    const float track_width = ImMax(
-        track_w + (m.switch_pressed_track_width - m.switch_track_width) * m.density * scale * press_t,
-        handle_size);
+    // The track stays 52x32dp while the handle grows. Unselected uses the
+    // 16dp handle; selected uses 24dp for its check; pressed reaches 28dp.
+    const float press_t = ImGuiM3SpringStepSpatialFast(id ^ 0x5357, held ? 1.0f : 0.0f);
+    const float on = *v;
+    const float rest_handle = (on ? m.switch_handle_with_icon : m.switch_handle) * m.density * scale;
+    const float handle_size = ImMin(rest_handle + (m.switch_pressed_handle * m.density * scale - rest_handle) * press_t,
+                                    track_h);
+    const float track_width = track_w;
     const float inset = (track_h - handle_size) * 0.5f;
 
     // The toggle animation proper: turning on rides one overshoot arc
@@ -2425,13 +2614,21 @@ bool ImGui::M3SwitchScaled(const char* label, const char* id_str, bool* v, float
     const float toggle_t = EaseStep(id ^ 0x5351, on ? 1.0f : 0.0f, 200.0f,
                                     on ? ImGuiM3EaseExpressiveFastSpatial : ImGuiM3EaseStandardDecelerate);
 
-    ImGuiM3DrawContainer(window->DrawList, track_bb, track_rounding, PackU32(on ? track_on_color : track_off_color),
-                         PackU32(on ? ImGuiM3Color(ImGuiM3Role_SurfaceTint) : outline_off_color),
+    const ImU32 track_fill = PackU32(disabled ? WithAlpha(on ? track_on_color : track_off_color, 0.12f)
+                                              : (on ? track_on_color : track_off_color));
+    const ImU32 track_outline = PackU32(disabled ? WithAlpha(outline_off_color, 0.12f)
+                                                 : (on ? ImGuiM3Color(ImGuiM3Role_SurfaceTint) : outline_off_color));
+    ImGuiM3DrawContainer(window->DrawList, track_bb, track_rounding, track_fill, track_outline,
                          m.switch_track_outline * m.density * scale);
 
-    // State layer on the track.
-    ImGuiM3State state = (hovered && held) ? ImGuiM3State_Pressed : hovered ? ImGuiM3State_Hovered : ImGuiM3State_Enabled;
-    ImGuiM3DrawStateLayer(window->DrawList, track_bb, track_rounding, on ? ImGuiM3Role_OnPrimary : ImGuiM3Role_OnSurface, state);
+    if (!disabled)
+    {
+        const ImGuiM3State state = (hovered && held) ? ImGuiM3State_Pressed : hovered ? ImGuiM3State_Hovered : ImGuiM3State_Enabled;
+        ImGuiM3DrawStateLayer(window->DrawList, track_bb, track_rounding,
+                              on ? ImGuiM3Role_OnPrimary : ImGuiM3Role_OnSurface, state);
+        if (g.NavId == id)
+            ImGuiM3DrawFocusIndicator(window->DrawList, total_bb, track_rounding);
+    }
 
     const float handle_half = handle_size * 0.5f;
     const float x_off = track_bb.Min.x + inset + handle_half;
@@ -2441,7 +2638,10 @@ bool ImGui::M3SwitchScaled(const char* label, const char* id_str, bool* v, float
                                    ImMin(x_off, x_on) - inset, ImMax(x_off, x_on) + inset);
     const ImVec2 handle_center(handle_x, track_bb.GetCenter().y);
     const float handle_r = handle_size * 0.5f;
-    const ImU32 handle_col = on ? PackU32(ImGuiM3Color(ImGuiM3Role_OnPrimary)) : PackU32(ImGuiM3Color(ImGuiM3Role_Outline));
+    const ImU32 handle_col = disabled ? PackU32(WithAlpha(on ? ImGuiM3Color(ImGuiM3Role_OnPrimary)
+                                                                : ImGuiM3Color(ImGuiM3Role_Outline), 0.38f))
+                                      : (on ? PackU32(ImGuiM3Color(ImGuiM3Role_OnPrimary))
+                                            : PackU32(ImGuiM3Color(ImGuiM3Role_Outline)));
     window->DrawList->AddCircleFilled(handle_center, handle_r, handle_col, window->DrawList->_CalcCircleAutoSegmentCount(handle_r));
 
     // Handle shadow, so the thumb reads as raised.
@@ -2455,12 +2655,14 @@ bool ImGui::M3SwitchScaled(const char* label, const char* id_str, bool* v, float
     {
         static const char kCheckGlyph[] = "\xEE\x97\x8A";
         ImFont* icon = ImGuiM3IconFont();
+        const ImU32 checkColor = disabled ? PackU32(WithAlpha(ImGuiM3Color(ImGuiM3Role_Primary), 0.38f))
+                                           : ImGuiM3ColorU32(ImGuiM3Role_Primary);
         if (icon)
         {
-            const float px = handle_size * 0.95f;
+            const float px = 16.0f * m.density * scale;
             const ImRect handle_bb(ImVec2(handle_center.x - handle_r, handle_center.y - handle_r),
                                    ImVec2(handle_center.x + handle_r, handle_center.y + handle_r));
-            ImGuiM3DrawIcon(window->DrawList, kCheckGlyph, handle_bb, px, PackU32(ImGuiM3Color(ImGuiM3Role_OnPrimary)));
+            ImGuiM3DrawIcon(window->DrawList, kCheckGlyph, handle_bb, px, checkColor);
         }
         else
         {
@@ -2468,8 +2670,8 @@ bool ImGui::M3SwitchScaled(const char* label, const char* id_str, bool* v, float
             const ImVec2 a = handle_center + ImVec2(-s * 0.7f, 0.0f);
             const ImVec2 b = handle_center + ImVec2(-s * 0.2f, s * 0.55f);
             const ImVec2 c = handle_center + ImVec2(s * 0.8f, -s * 0.6f);
-            window->DrawList->AddLine(a, b, PackU32(ImGuiM3Color(ImGuiM3Role_OnPrimary)), 2.0f * m.density);
-            window->DrawList->AddLine(b, c, PackU32(ImGuiM3Color(ImGuiM3Role_OnPrimary)), 2.0f * m.density);
+            window->DrawList->AddLine(a, b, checkColor, 2.0f * m.density);
+            window->DrawList->AddLine(b, c, checkColor, 2.0f * m.density);
         }
     }
 
@@ -2480,7 +2682,13 @@ bool ImGui::M3SwitchScaled(const char* label, const char* id_str, bool* v, float
     }
 
     if (label && label_size.x > 0.0f)
-        RenderText(ImVec2(track_bb.Max.x + g.Style.ItemInnerSpacing.x, total_bb.Min.y + (total_bb.GetHeight() - label_size.y) * 0.5f), label);
+    {
+        const float disabled_content = disabled ? ImClamp(0.38f / ImMax(g.Style.Alpha, 0.01f), 0.0f, 1.0f) : 1.0f;
+        PushStyleColor(ImGuiCol_Text, PackU32(WithAlpha(ImGuiM3Color(ImGuiM3Role_OnSurface), disabled_content)));
+        RenderText(ImVec2(track_bb.Max.x + g.Style.ItemInnerSpacing.x,
+                          total_bb.Min.y + (total_bb.GetHeight() - label_size.y) * 0.5f), label);
+        PopStyleColor();
+    }
 
     IMGUI_TEST_ENGINE_ITEM_INFO(id, label ? label : id_str, g.LastItemData.StatusFlags);
     return pressed;
@@ -2496,8 +2704,9 @@ bool ImGui::M3Fab(const char* glyph, const char* tooltip, bool large)
     ImGuiContext& g = *GImGui;
     const ImGuiM3Metrics& m = ImGuiM3GetMetrics();
     const float size = (large ? m.fab_size_large : m.fab_size) * m.density;
-    const float radius = ImGuiM3Radius(large ? ImGuiM3Shape_ExtraLarge : ImGuiM3Shape_Large);
+    const float radius = ImGuiM3Radius(large ? ImGuiM3Shape_ExtraLarge : ImGuiM3Shape_LargeIncreased);
     const float press_radius = ImGuiM3Radius(large ? ImGuiM3Shape_Large : ImGuiM3Shape_Medium);
+    const bool disabled = (GImGui->CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
 
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
@@ -2514,23 +2723,24 @@ bool ImGui::M3Fab(const char* glyph, const char* tooltip, bool large)
     const bool pressed = ButtonBehavior(bb, id, &hovered, &held);
     const ImGuiM3ShapeRounding rounding = ImGuiM3MorphedRounding(bb.GetSize(), radius, press_radius, held && hovered, id);
 
-    // FAB rests at elevation 3, drops to 0 while pressed.
-    const float press_t = ImGuiM3SpringStepSpatialFast(id ^ 0x464142, held ? 1.0f : 0.0f);
-    const int elevation = (int)ImLerp(3.0f, 0.0f, press_t);
-    ImGuiM3DrawElevation(window->DrawList, bb, rounding, elevation);
-    ImGuiM3DrawContainer(window->DrawList, bb, rounding, ImGuiM3ColorU32(ImGuiM3Role_PrimaryContainer), 0, 0.0f);
-    ImGuiM3State state = (hovered && held) ? ImGuiM3State_Pressed : hovered ? ImGuiM3State_Hovered : ImGuiM3State_Enabled;
-    ImGuiM3DrawStateLayer(window->DrawList, bb, rounding, ImGuiM3Role_OnPrimaryContainer, state);
+    const int elevation = held ? 3 : (hovered ? 4 : 3);
+    if (!disabled)
+        ImGuiM3DrawElevation(window->DrawList, bb, rounding, elevation);
+    const ImU32 fill = disabled ? PackU32(WithAlpha(ImGuiM3Color(ImGuiM3Role_PrimaryContainer), 0.12f))
+                                : ImGuiM3ColorU32(ImGuiM3Role_PrimaryContainer);
+    ImGuiM3DrawContainer(window->DrawList, bb, rounding, fill, 0, 0.0f);
+    if (!disabled)
+    {
+        const ImGuiM3State state = (hovered && held) ? ImGuiM3State_Pressed : hovered ? ImGuiM3State_Hovered : ImGuiM3State_Enabled;
+        ImGuiM3DrawStateLayer(window->DrawList, bb, rounding, ImGuiM3Role_OnPrimaryContainer, state);
+        if (GImGui->NavId == id)
+            ImGuiM3DrawFocusIndicator(window->DrawList, bb, rounding);
+    }
 
-    const ImVec2 text_size = CalcTextSize(glyph, NULL, true);
-    PushStyleColor(ImGuiCol_Text, ImGuiM3ColorU32(ImGuiM3Role_OnPrimaryContainer));
-    // ink-centre the glyph; non-icon glyphs fall back to normal centred layout.
-    ImVec2 ink_center;
-    if (ImGuiM3IconInkCenterXY(GetFont(), GetFontSize(), glyph, ink_center))
-        RenderText(ImVec2(bb.GetCenter().x - ink_center.x, bb.GetCenter().y - ink_center.y), glyph);
-    else
-        RenderTextClipped(bb.Min, bb.Max, glyph, NULL, &text_size, ImVec2(0.5f, 0.5f), &bb);
-    PopStyleColor();
+    const ImU32 icon_color = disabled ? PackU32(WithAlpha(ImGuiM3Color(ImGuiM3Role_OnPrimaryContainer), 0.38f))
+                                      : ImGuiM3ColorU32(ImGuiM3Role_OnPrimaryContainer);
+    const float icon_px = (large ? m.fab_icon_large : m.fab_icon) * m.density;
+    ImGuiM3DrawIcon(window->DrawList, glyph, bb, icon_px, icon_color);
 
     if (tooltip)
         SetItemTooltip("%s", tooltip);
@@ -2574,28 +2784,26 @@ void ImGui::M3Icon(const char* glyph, ImVec2 size_arg)
 void ImGui::M3SectionHeader(const char* label, const char* icon)
 {
     const ImGuiM3Metrics& m = ImGuiM3GetMetrics();
-    // M3 "emphasized" title: the document face at the title-medium step.
-    PushStyleColor(ImGuiCol_Text, ImGuiM3ColorU32(ImGuiM3Role_Primary));
-    const ImGuiM3TypeSpec ts = ImGuiM3GetTypeStyle(ImGuiM3Type_TitleMedium);
-    const float title_px = ts.size * ImGuiM3GetMetrics().density;
-    ImFont* bold = ImGuiM3FontBold();
-    if (bold)
-        PushFont(bold, title_px);
-    if (icon)
+    const float icon_px = 24.0f * m.density;
+    const float title_px = ImGuiM3GetTypeStyle(ImGuiM3Type_TitleLarge).size * m.density;
+    ImFont* titleFont = ImGuiM3FontBold();
+    const ImVec2 titleSize = titleFont->CalcTextSizeA(title_px, FLT_MAX, 0.0f, label ? label : "");
+    const float rowH = ImMax(icon_px, titleSize.y);
+    const ImVec2 pos = GetCursorScreenPos();
+    const float rowW = ImMax(GetContentRegionAvail().x, 1.0f);
+    Dummy(ImVec2(rowW, rowH));
+    ImDrawList* dl = GetWindowDrawList();
+    float textX = pos.x;
+    if (icon && ImGuiM3IconFont())
     {
-        // bring the card glyph up a touch so it reads at the title's weight.
-        if (bold)
-            PushFont(bold, title_px * 1.18f);
-        TextUnformatted(icon);
-        if (bold)
-            PopFont();
-        SameLine();
+        const ImRect iconRect(ImVec2(pos.x, pos.y + (rowH - icon_px) * 0.5f),
+                              ImVec2(pos.x + icon_px, pos.y + (rowH + icon_px) * 0.5f));
+        ImGuiM3DrawIcon(dl, icon, iconRect, icon_px, ImGuiM3ColorU32(ImGuiM3Role_Primary));
+        textX += icon_px + 12.0f * m.density;
     }
-    TextUnformatted(label);
-    if (bold)
-        PopFont();
-    PopStyleColor();
-    (void)m;
+    dl->AddText(titleFont, title_px,
+                ImVec2(textX, pos.y + (rowH - titleSize.y) * 0.5f),
+                ImGuiM3ColorU32(ImGuiM3Role_OnSurface), label ? label : "");
 }
 
 void ImGui::M3Divider(ImGuiM3Role role)
@@ -2622,8 +2830,6 @@ void ImGui::M3CardBegin(const char* id, const char* title, const char* icon, con
                ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding,
                ImGuiWindowFlags_None);
     CardDepth++;
-    // A titled card that was handed an icon leads with a hero: expressive's big
-    // accent disc, one per card, at the very top of it.
     if (title)
     {
         if (icon)
@@ -2649,12 +2855,12 @@ void ImGui::M3HeroHeader(const char* glyph, const char* label, const char* suppo
 
     const ImGuiM3Metrics& m = ImGuiM3GetMetrics();
     const float density = m.density;
-    const float circle = (circle_px > 0.0f ? circle_px : 56.0f) * density;
+    const float circle = (circle_px > 0.0f ? circle_px : 96.0f) * density;
     const float gap = 16.0f * density;
     const float title_px = ImGuiM3GetTypeStyle(ImGuiM3Type_TitleLarge).size * density;
     const float support_px = ImGuiM3GetTypeStyle(ImGuiM3Type_BodySmall).size * density;
     ImFont* title_font = ImGuiM3FontBold();
-    ImFont* support_font = ImGuiM3FontBodyBold();
+    ImFont* support_font = ImGuiM3FontRegular();
     const bool has_support = support && support[0];
 
     PushFont(title_font, title_px);
@@ -2678,16 +2884,21 @@ void ImGui::M3HeroHeader(const char* glyph, const char* label, const char* suppo
 
     ImDrawList* dl = window->DrawList;
     const float cy = pos.y + block_h * 0.5f;
-    // accent disc, dark glyph: expressive's hero leading icon.
-    dl->AddCircleFilled(ImVec2(pos.x + circle * 0.5f, cy), circle * 0.5f,
-                        ImGuiM3ColorU32(ImGuiM3Role_PrimaryContainer), 48);
+    const ImRect shape_bb(ImVec2(pos.x, cy - circle * 0.5f),
+                          ImVec2(pos.x + circle, cy + circle * 0.5f));
+    const ImGuiID shapeId = GetID("##hero_shape");
+    ImGuiStorage* storage = GetStateStorage();
+    float progress = storage->GetFloat(shapeId, 0.0f);
+    progress = ImMin(1.0f, progress + ImGui::GetIO().DeltaTime / 0.35f);
+    storage->SetFloat(shapeId, progress);
+    const float shapeMorph = 1.0f - ImPow(1.0f - progress, 3.0f);
+    ImGuiM3DrawShapeMorph(dl, shape_bb, ImGuiM3MorphShape_Circle, ImGuiM3MorphShape_Cookie,
+                          shapeMorph, ImGuiM3ColorU32(ImGuiM3Role_PrimaryContainer));
     if (glyph && ImGuiM3IconFont())
     {
-        const float icon_px = circle * 0.56f;
-        ImGuiM3DrawIcon(dl, glyph,
-                        ImRect(ImVec2(pos.x + (circle - icon_px) * 0.5f, cy - icon_px * 0.5f),
-                               ImVec2(pos.x + (circle + icon_px) * 0.5f, cy + icon_px * 0.5f)),
-                        icon_px, ImGuiM3ColorU32(ImGuiM3Role_OnPrimaryContainer));
+        const float icon_px = ImMin(circle * 0.50f, 48.0f * density);
+        ImGuiM3DrawIcon(dl, glyph, shape_bb, icon_px,
+                        ImGuiM3ColorU32(ImGuiM3Role_OnPrimaryContainer));
     }
 
     const float text_x = pos.x + circle + gap;
@@ -2712,7 +2923,7 @@ void ImGui::M3CardEnd()
 float ImGui::M3HeroHeight(float circle_px)
 {
     const ImGuiM3Metrics& m = ImGuiM3GetMetrics();
-    const float circle = (circle_px > 0.0f ? circle_px : 56.0f) * m.density;
+    const float circle = (circle_px > 0.0f ? circle_px : 96.0f) * m.density;
     const float title_px = ImGuiM3GetTypeStyle(ImGuiM3Type_TitleLarge).size * m.density;
     PushFont(ImGuiM3FontBold(), title_px);
     const ImVec2 title_size = CalcTextSize("Ag", NULL, true);
@@ -2729,7 +2940,7 @@ bool ImGui::M3HeroSwitch(const char* glyph, const char* label, const char* id, b
 
     const ImGuiM3Metrics& m = ImGuiM3GetMetrics();
     const float density = m.density;
-    const float circle = 56.0f * density;
+    const float circle = 96.0f * density;
     const float gap = 16.0f * density;
     const float title_px = ImGuiM3GetTypeStyle(ImGuiM3Type_TitleLarge).size * density;
     ImFont* title_font = ImGuiM3FontBold();
@@ -2750,15 +2961,24 @@ bool ImGui::M3HeroSwitch(const char* glyph, const char* label, const char* id, b
 
     ImDrawList* dl = window->DrawList;
     const float cy = pos.y + row_h * 0.5f;
-    dl->AddCircleFilled(ImVec2(pos.x + circle * 0.5f, cy), circle * 0.5f,
-                        ImGuiM3ColorU32(ImGuiM3Role_PrimaryContainer), 48);
+    const ImRect shape_bb(ImVec2(pos.x, cy - circle * 0.5f),
+                          ImVec2(pos.x + circle, cy + circle * 0.5f));
+    const ImGuiID shapeId = GetID("##hero_switch_shape");
+    ImGuiStorage* storage = GetStateStorage();
+    const float target = *v ? 1.0f : 0.0f;
+    float progress = storage->GetFloat(shapeId, target);
+    const float duration = target > progress ? 0.35f : 0.22f;
+    progress += ImClamp(target - progress, -ImGui::GetIO().DeltaTime / duration,
+                        ImGui::GetIO().DeltaTime / duration);
+    storage->SetFloat(shapeId, progress);
+    const float shapeMorph = target > 0.5f ? 1.0f - ImPow(1.0f - progress, 3.0f) : progress;
+    ImGuiM3DrawShapeMorph(dl, shape_bb, ImGuiM3MorphShape_Circle, ImGuiM3MorphShape_Cookie,
+                          shapeMorph, ImGuiM3ColorU32(ImGuiM3Role_PrimaryContainer));
     if (glyph && ImGuiM3IconFont())
     {
-        const float icon_px = circle * 0.56f;
-        ImGuiM3DrawIcon(dl, glyph,
-                        ImRect(ImVec2(pos.x + (circle - icon_px) * 0.5f, cy - icon_px * 0.5f),
-                               ImVec2(pos.x + (circle + icon_px) * 0.5f, cy + icon_px * 0.5f)),
-                        icon_px, ImGuiM3ColorU32(ImGuiM3Role_OnPrimaryContainer));
+        const float icon_px = ImMin(circle * 0.50f, 48.0f * density);
+        ImGuiM3DrawIcon(dl, glyph, shape_bb, icon_px,
+                        ImGuiM3ColorU32(ImGuiM3Role_OnPrimaryContainer));
     }
     dl->AddText(title_font, title_px, ImVec2(pos.x + circle + gap, cy - title_size.y * 0.5f),
                 ImGuiM3ColorU32(ImGuiM3Role_OnSurface), label ? label : "");
@@ -2778,12 +2998,13 @@ void ImGui::M3ListItem(const char* label, bool selected, bool* p_selected)
     ImGuiContext& g = *GImGui;
     ImGuiWindow* window = GetCurrentWindow();
     const ImGuiM3Metrics& m = ImGuiM3GetMetrics();
+    const bool disabled = (g.CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
 
     const ImVec2 label_size = CalcTextSize(label, NULL, true);
     const float row_h = m.list_item_height_1 * m.density;
     const ImVec2 pos = window->DC.CursorPos;
     const ImVec2 avail = GetContentRegionAvail();
-    const ImRect bb(pos, pos + ImVec2(ImMax(avail.x, label_size.x + 24.0f), row_h));
+    const ImRect bb(pos, pos + ImVec2(ImMax(avail.x, label_size.x + 32.0f * m.density), row_h));
     const ImGuiID id = window->GetID(label);
 
     ItemSize(bb.GetSize());
@@ -2792,24 +3013,32 @@ void ImGui::M3ListItem(const char* label, bool selected, bool* p_selected)
     {
         bool hovered, held;
         pressed = ButtonBehavior(bb, id, &hovered, &held);
-
-        // selected items use secondary-container and a larger radius; hovered use a
-        // state layer.
-        const float rest_radius = selected ? ImGuiM3Radius(ImGuiM3Shape_Large) : ImGuiM3Radius(ImGuiM3Shape_ExtraSmall);
-        const float press_radius = ImGuiM3Radius(ImGuiM3Shape_Large);
-        const ImGuiM3ShapeRounding rounding = ImGuiM3MorphedRounding(bb.GetSize(), rest_radius, press_radius, hovered && held, id);
+        const float hover_t = ImGuiM3SpringStepSpatialFast(id ^ 0x4C495354, hovered ? 1.0f : 0.0f);
+        const float press_t = ImGuiM3SpringStepSpatialFast(id ^ 0x4C495350, held ? 1.0f : 0.0f);
+        const float rest = selected ? ImGuiM3Radius(ImGuiM3Shape_Large) : ImGuiM3Radius(ImGuiM3Shape_ExtraSmall);
+        const float hover = ImGuiM3Radius(ImGuiM3Shape_Medium);
+        const float pressed_radius = ImGuiM3Radius(ImGuiM3Shape_Large);
+        const float radius = ImMin(ImLerp(ImLerp(rest, hover, hover_t), pressed_radius, press_t), row_h * 0.5f);
+        const ImGuiM3ShapeRounding rounding{ radius, radius, radius, radius };
 
         if (selected)
             ImGuiM3PathRoundedRect(window->DrawList, bb, rounding, ImGuiM3ColorU32(ImGuiM3Role_SecondaryContainer));
-        if (selected)
-            ImGuiM3DrawStateLayer(window->DrawList, bb, rounding, ImGuiM3Role_OnSecondaryContainer,
-                                  (hovered && held) ? ImGuiM3State_Pressed : hovered ? ImGuiM3State_Hovered : ImGuiM3State_Enabled);
-        else
-            ImGuiM3DrawStateLayer(window->DrawList, bb, rounding, ImGuiM3Role_OnSurface,
-                                  (hovered && held) ? ImGuiM3State_Pressed : hovered ? ImGuiM3State_Hovered : ImGuiM3State_Enabled);
+        if (!disabled)
+        {
+            const ImGuiM3State state = (hovered && held) ? ImGuiM3State_Pressed : hovered ? ImGuiM3State_Hovered : ImGuiM3State_Enabled;
+            ImGuiM3DrawStateLayer(window->DrawList, bb, rounding,
+                                  selected ? ImGuiM3Role_OnSecondaryContainer : ImGuiM3Role_OnSurface, state);
+            if (g.NavId == id)
+                ImGuiM3DrawFocusIndicator(window->DrawList, bb, rounding);
+        }
 
-        PushStyleColor(ImGuiCol_Text, selected ? ImGuiM3ColorU32(ImGuiM3Role_OnSecondaryContainer) : ImGuiM3ColorU32(ImGuiM3Role_OnSurface));
-        RenderText(ImVec2(bb.Min.x + 16.0f * m.density, bb.Min.y + (bb.GetHeight() - label_size.y) * 0.5f), label);
+        const float disabled_content = disabled ? ImClamp(0.38f / ImMax(g.Style.Alpha, 0.01f), 0.0f, 1.0f) : 1.0f;
+        const ImU32 text_color = disabled ? PackU32(WithAlpha(ImGuiM3Color(ImGuiM3Role_OnSurface), disabled_content))
+                                          : ImGuiM3ColorU32(selected ? ImGuiM3Role_OnSecondaryContainer : ImGuiM3Role_OnSurface);
+        PushStyleColor(ImGuiCol_Text, text_color);
+        RenderTextClipped(bb.Min + ImVec2(16.0f * m.density, 0.0f),
+                          bb.Max - ImVec2(16.0f * m.density, 0.0f), label, NULL, &label_size,
+                          ImVec2(0.0f, 0.5f), &bb);
         PopStyleColor();
     }
 
@@ -3140,10 +3369,9 @@ bool ImGui::M3ConnectedButtonGroup(const char* id, const char* const* labels, in
             const bool is_selected = (i == *selected);
             ImGuiM3ShapeRounding rounding = ImGuiM3ConnectedSegmentRounding(bb.GetSize(), i, count);
 
-            // the same press morph a standalone button gets, so every pill-shaped
-            // control in the overlay rounds down while held
-            const float seg_morph = ImGuiM3SpringStepEffectsDefault(seg_id ^ 0x434F4E47, held ? 1.0f : 0.0f);
-            const float seg_press = ImGuiM3Radius(ImGuiM3Shape_ExtraSmall);
+            // the navbar's saturated default spring cannot overshoot into a square
+            const float seg_morph = ImSaturate(ImGuiM3SpringStepSpatialDefault(seg_id ^ 0x434F4E47, held ? 1.0f : 0.0f));
+            const float seg_press = ImGuiM3Radius(ImGuiM3Shape_Large);
             auto morph_corner = [&](float c) { return c + (ImMin(c, seg_press) - c) * seg_morph; };
             rounding.tl = morph_corner(rounding.tl);
             rounding.tr = morph_corner(rounding.tr);
@@ -3170,7 +3398,8 @@ bool ImGui::M3ConnectedButtonGroup(const char* id, const char* const* labels, in
             // 1dp outline just inside the shared shape.
             ImGuiM3DrawContainer(window->DrawList, bb, rounding, 0, ImGuiM3ColorU32(ImGuiM3Role_Outline), outline_w);
 
-            RenderNavCursor(bb, seg_id);
+            if (GImGui->NavId == seg_id)
+                ImGuiM3DrawFocusIndicator(window->DrawList, bb, rounding);
 
             // weight carries the selected state: selected is bold, the rest medium.
             ImFont* font = is_selected ? bold : medium;
@@ -3363,7 +3592,7 @@ bool ImGui::M3NavigationDock(const char* id, const char* const* labels, int coun
             // the label is always visible, below the pill and outside it
             {
                 const ImVec4 lcRest = ImGuiM3Color(ImGuiM3Role_OnSurfaceVariant);
-                const ImVec4 lcAct  = ImGuiM3Color(ImGuiM3Role_OnSurface);
+                const ImVec4 lcAct  = ImGuiM3Color(ImGuiM3Role_Secondary);
                 const ImVec4 lc = ImVec4(ImLerp(lcRest.x, lcAct.x, t), ImLerp(lcRest.y, lcAct.y, t),
                                          ImLerp(lcRest.z, lcAct.z, t), 1.0f);
                 PushStyleColor(ImGuiCol_Text, PackU32(lc));
@@ -3376,7 +3605,8 @@ bool ImGui::M3NavigationDock(const char* id, const char* const* labels, int coun
                 PopStyleColor();
             }
 
-            RenderNavCursor(slotBB, sid);
+            if (GImGui->NavId == sid)
+                ImGuiM3DrawFocusIndicator(dl, slotBB, dockRound);
 
             if (pressed && i != *selected)
             {
@@ -3481,6 +3711,7 @@ void ImGui::M3ThemeEditorColors()
             SetRoleOverridden(role, false);
             ResolveTheme();
             ImGuiM3ApplyToStyle(1.0f);
+            ImGuiM3WriteThemeFile(ImGuiM3GetThemeFile());
         }
         PopID();
     }
@@ -3514,9 +3745,17 @@ void ImGui::M3ThemeEditorBlur()
 
 void ImGui::M3ThemeEditorShape()
 {
+    bool changed = false;
+    changed |= ImGui::SliderFloat("Density", &g_theme.metrics.density, 0.5f, 2.0f, "%.2fx");
+    changed |= ImGui::SliderFloat("Roundness", &g_theme.metrics.shape_scale, 0.0f, 2.0f, "%.2f");
+    changed |= M3Switch("Reduced motion", &g_theme.metrics.reduced_motion);
+    if (changed)
+    {
+        ResolveTheme();
+        ImGuiM3ApplyToStyle(1.0f);
+        ImGuiM3WriteThemeFile(ImGuiM3GetThemeFile());
+    }
     const ImGuiM3Metrics& m = ImGuiM3GetMetrics();
-    ImGui::SliderFloat("Density", &g_theme.metrics.density, 0.5f, 2.0f, "%.2fx");
-    ImGui::SliderFloat("Shape scale", &g_theme.metrics.shape_scale, 0.0f, 2.0f, "%.2f");
     ImGui::TextDisabled("corner scale: none %.0f  xs %.0f  s %.0f  m %.0f  l %.0f  l+ %.0f  xl %.0f  xl+ %.0f  xxl %.0f",
                         m.corner_none, m.corner_xs, m.corner_s, m.corner_m, m.corner_l, m.corner_l_increased, m.corner_xl,
                         m.corner_xl_increased, m.corner_xxl);

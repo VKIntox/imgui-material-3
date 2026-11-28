@@ -151,6 +151,7 @@ struct ImGuiM3Metrics
     // Scaling.
     float       density = 1.0f;             // Multiplies every dp value below.
     float       shape_scale = 1.0f;         // M3 Expressive shape scale knob.
+    bool        reduced_motion = false;     // Springs adopt their target immediately.
     float       corner_none = 0.0f;
     float       corner_xs = 4.0f;
     float       corner_s = 8.0f;
@@ -181,10 +182,10 @@ struct ImGuiM3Metrics
     float       icon_button_icon = 24.0f;
 
     // FAB.
-    float       fab_size = 56.0f;
+    float       fab_size = 80.0f;
     float       fab_size_small = 40.0f;
     float       fab_size_large = 96.0f;
-    float       fab_icon = 24.0f;
+    float       fab_icon = 28.0f;
     float       fab_icon_large = 36.0f;
 
     // Containers.
@@ -195,19 +196,19 @@ struct ImGuiM3Metrics
     float       chip_icon = 18.0f;
     float       dialog_radius = 28.0f;
     float       dialog_min_width = 280.0f;
-    float       menu_radius = 16.0f;
-    float       menu_padding_x = 6.0f;
-    float       menu_padding_y = 6.0f;
-    float       menu_item_height = 48.0f;
+    float       menu_radius = 48.0f;
+    float       menu_padding_x = 8.0f;
+    float       menu_padding_y = 2.0f;
+    float       menu_item_height = 24.0f;
     float       snackbar_radius = 4.0f;
     float       snackbar_height_1 = 48.0f;
     float       snackbar_height_2 = 68.0f;
     float       search_bar_height = 56.0f;
 
     // Navigation.
-    float       nav_bar_height = 66.0f;
+    float       nav_bar_height = 80.0f;
     float       nav_rail_width = 80.0f;
-    float       nav_indicator_width = 64.0f;
+    float       nav_indicator_width = 56.0f;
     float       nav_indicator_height = 32.0f;
     float       nav_rail_indicator_width = 56.0f;
     float       badge_size = 16.0f;
@@ -217,11 +218,11 @@ struct ImGuiM3Metrics
     float       switch_track_width = 52.0f;
     float       switch_track_height = 32.0f;
     float       switch_track_outline = 2.0f;
-    float       switch_handle = 20.0f;
+    float       switch_handle = 16.0f;
     float       switch_handle_inset = 4.0f;
-    float       switch_handle_with_icon = 22.0f;
-    float       switch_pressed_track_width = 40.0f;
-    float       switch_pressed_handle = 26.0f;
+    float       switch_handle_with_icon = 24.0f;
+    float       switch_pressed_track_width = 52.0f;
+    float       switch_pressed_handle = 28.0f;
 
     float       checkbox_size = 18.0f;
     float       checkbox_radius = 2.0f;
@@ -409,11 +410,14 @@ IMGUI_API ImFont*             ImGuiM3FontMedium();
 IMGUI_API ImFont*             ImGuiM3FontBold();
 IMGUI_API ImFont*             ImGuiM3FontExtraBold();
 IMGUI_API ImFont*             ImGuiM3FontRegular();
+IMGUI_API ImFont*             ImGuiM3FontDocumentRegular();
+IMGUI_API ImFont*             ImGuiM3FontDocumentMedium();
 // Body-family bold (Roboto Flex 700). Used for supporting lines that need to
 // read as emphasis without switching to the document face.
 IMGUI_API ImFont*             ImGuiM3FontBodyBold();
 // Font indices are unstable with MergeMode entries, so faces arrive by pointer.
 IMGUI_API void                ImGuiM3SetTextFonts(ImFont* regular, ImFont* medium, ImFont* bold, ImFont* extra_bold);
+IMGUI_API void                ImGuiM3SetDocumentFonts(ImFont* regular, ImFont* medium);
 IMGUI_API void                ImGuiM3SetBodyBoldFont(ImFont* body_bold);
 
 // Material 3 type scale. `brand` roles use the document face, the rest the body
@@ -437,9 +441,9 @@ struct ImGuiM3TypeSpec
     bool  brand = false;         // brand/document face vs body face
 };
 
-IMGUI_API ImGuiM3TypeSpec ImGuiM3GetTypeStyle(ImGuiM3TypeStyle style);
-IMGUI_API ImFont*         ImGuiM3TypeStyleFont(ImGuiM3TypeStyle style);
-IMGUI_API void            ImGuiM3PushTextStyle(ImGuiM3TypeStyle style, float scale = 1.0f);
+IMGUI_API ImGuiM3TypeSpec ImGuiM3GetTypeStyle(ImGuiM3TypeStyle style, bool emphasized = false);
+IMGUI_API ImFont*         ImGuiM3TypeStyleFont(ImGuiM3TypeStyle style, bool emphasized = false);
+IMGUI_API void            ImGuiM3PushTextStyle(ImGuiM3TypeStyle style, float scale = 1.0f, bool emphasized = false);
 IMGUI_API void            ImGuiM3PopTextStyle();
 
 // 4dp baseline spacing scale. dp values.
@@ -530,6 +534,20 @@ IMGUI_API float ImGuiM3PillRadius(ImVec2 size, float radius);
 // Spring-animated morph from `radius` toward `pressed_radius` while pressed.
 IMGUI_API ImGuiM3ShapeRounding ImGuiM3MorphedRounding(ImVec2 size, float radius, float pressed_radius, bool pressed, ImGuiID id);
 
+// Expressive normalized contours. Both ends use the same vertex count, so the
+// interpolation is a real shape morph rather than a cross-fade.
+enum ImGuiM3MorphShape_
+{
+    ImGuiM3MorphShape_Circle = 0,
+    ImGuiM3MorphShape_Cookie,
+    ImGuiM3MorphShape_SoftBurst,
+    ImGuiM3MorphShape_Flower,
+    ImGuiM3MorphShape_COUNT
+};
+typedef ImGuiM3MorphShape_ ImGuiM3MorphShape;
+IMGUI_API void ImGuiM3DrawShapeMorph(ImDrawList* draw_list, const ImRect& bb, ImGuiM3MorphShape from,
+                                     ImGuiM3MorphShape to, float morph01, ImU32 color);
+
 // Connected button group geometry: pill outer corners, 8dp inner at size S;
 // `index` is 0-based, `count` the segment count.
 IMGUI_API float ImGuiM3ConnectedInnerRadius();
@@ -537,6 +555,8 @@ IMGUI_API ImGuiM3ShapeRounding ImGuiM3ConnectedSegmentRounding(ImVec2 size, int 
 
 // Draws an M3 state layer over a rect: `role` at `state`'s opacity.
 IMGUI_API void ImGuiM3DrawStateLayer(ImDrawList* draw_list, const ImRect& bb, ImGuiM3ShapeRounding rounding, ImGuiM3Role role, ImGuiM3State state);
+// Visible keyboard-focus indicator, outside the component bounds.
+IMGUI_API void ImGuiM3DrawFocusIndicator(ImDrawList* draw_list, const ImRect& bb, ImGuiM3ShapeRounding rounding, ImGuiM3Role role = ImGuiM3Role_Primary);
 
 // Material Symbols disclosure mark for a tree/expander: prefers the icon face's
 // `expand_more` when open and `chevron_right` when closed, falling back to the
@@ -585,7 +605,7 @@ namespace ImGui
         ImGuiM3Button_Trailing,
     };
     typedef ImGuiM3ButtonEdge_ ImGuiM3ButtonEdge;
-    IMGUI_API bool M3Button(const char* label, ImGuiM3ButtonVariant variant, const ImVec2& size_arg = ImVec2(0, 0), bool strong_label = false, ImGuiM3ButtonEdge edge = ImGuiM3Button_Alone);
+    IMGUI_API bool M3Button(const char* label, ImGuiM3ButtonVariant variant, const ImVec2& size_arg = ImVec2(0, 0), bool strong_label = false, ImGuiM3ButtonEdge edge = ImGuiM3Button_Alone, const char* leading_icon = NULL, float icon_px_override = 0.0f);
     // the width M3Button would size itself to, for laying a row out before it submits
     IMGUI_API float M3ButtonWidth(const char* label, bool strong_label = false);
     IMGUI_API bool M3IconButton(const char* glyph, const char* tooltip, ImGuiM3ButtonVariant variant = ImGuiM3Button_Text);
